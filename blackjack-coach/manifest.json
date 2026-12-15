@@ -1,11 +1,13 @@
 {
   "manifest_version": 3,
   "name": "Blackjack Basic Strategy Coach",
-  "version": "1.0.0",
-  "description": "Плавающая панель-советчик и тренажёр по базовой стратегии блэкджека. Карты вводишь сам — расширение ничего не читает с экрана и не ходит в сеть.",
+  "version": "1.2.0",
+  "description": "Плавающая панель-советчик по базовой стратегии блэкджека: ручной ввод, тренажёр, распознавание карт с экрана (шаблоны или нейросеть через OpenRouter).",
   "action": { "default_title": "Показать/скрыть Blackjack Coach" },
   "permissions": ["storage"],
+  "host_permissions": ["https://openrouter.ai/*"],
   "background": { "service_worker": "background.js" },
+  "options_page": "options.html",
   "commands": {
     "toggle-panel": {
       "suggested_key": { "default": "Alt+B" },

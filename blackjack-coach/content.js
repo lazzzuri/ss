@@ -2,16 +2,17 @@
  * Three tabs:
  *   • Советчик  — tap your cards + dealer upcard, get the correct move.
  *   • Тренажёр  — practice hands, scored.
- *   • Экран     — capture the tab via getDisplayMedia and recognise cards from
- *                 the pixels (calibrated slots + taught rank templates), then
- *                 feed the verified strategy engine and show the move live.
+ *   • Экран     — capture the tab via getDisplayMedia and read the cards, either
+ *                 locally (calibrated slots + taught rank templates) or with a
+ *                 vision LLM via OpenRouter (background.js, user's own key),
+ *                 then feed the verified strategy engine and show the move live.
  *
  * Strategy engine is pure lookup math (4–8 decks; H17 / surrender / DAS toggles),
- * verified against 62 reference hands. No network calls anywhere.
+ * verified against 62 reference hands. The only network call is the optional AI
+ * mode, made by the service worker; this script never sees the API key.
  *
- * Honest note: pixel recognition must be calibrated per site (mark where cards
- * sit, teach what each rank looks like). It is inherently less reliable than
- * reading values a site you own exposes in the DOM.
+ * Honest note: template recognition must be calibrated per site; the AI mode
+ * needs no calibration but costs a fraction of a cent per frame and can misread.
  */
 (function () {
   if (window.__bjCoachLoaded) return;
@@ -98,8 +99,16 @@
     thresh: 0.9,
     mode: 'idle',                         // 'idle' | 'dealer' | 'player' | 'teach'
     teachRank: 11,
-    lastFrame: null,                      // ImageBitmap-less: we keep a canvas
+    engine: 'ai',                         // 'templates' | 'ai'
   };
+  // AI (vision LLM via OpenRouter). The key is NOT here: background.js keeps it.
+  const AI_MODELS = [
+    ['qwen/qwen3.7-flash', 'Qwen 3.7 Flash — дёшево, хорошо видит (по умолчанию)'],
+    ['qwen/qwen4-35b-a3b', 'Qwen4 35B-A3B — ещё дешевле'],
+    ['google/gemini-2.5-flash-lite', 'Gemini 2.5 Flash-Lite — дороже, надёжнее'],
+    ['google/gemma-4-26b-a4b-it:free', 'Gemma 4 26B :free — бесплатно, с лимитами']
+  ];
+  const ai = { hasKey: false, model: AI_MODELS[0][0], auto: false, interval: 3000, busy: false, timer: 0, last: null, sig: null, spent: 0, calls: 0 };
   const frameCanvas = document.createElement('canvas');
   const frameCtx = frameCanvas.getContext('2d', { willReadFrequently: true });
   const tCanvas = document.createElement('canvas'); tCanvas.width = TW; tCanvas.height = TH;
@@ -110,6 +119,30 @@
     frameCanvas.width = v.videoWidth; frameCanvas.height = v.videoHeight;
     frameCtx.drawImage(v, 0, 0, v.videoWidth, v.videoHeight);
     return true;
+  }
+  // downscale current frame to a JPEG data URL for the vision model (keeps cost/bytes low)
+  const dlCanvas = document.createElement('canvas');
+  const dlCtx = dlCanvas.getContext('2d');
+  function frameToDataUrl(maxW) {
+    const W = frameCanvas.width, H = frameCanvas.height; if (!W) return null;
+    const s = Math.min(1, maxW / W);
+    dlCanvas.width = Math.max(1, Math.round(W * s)); dlCanvas.height = Math.max(1, Math.round(H * s));
+    dlCtx.drawImage(frameCanvas, 0, 0, dlCanvas.width, dlCanvas.height);
+    return dlCanvas.toDataURL('image/jpeg', 0.7);
+  }
+  // tiny grayscale fingerprint of the frame: auto mode skips frames that did not change
+  const sgCanvas = document.createElement('canvas'); sgCanvas.width = 48; sgCanvas.height = 27;
+  const sgCtx = sgCanvas.getContext('2d', { willReadFrequently: true });
+  function frameSig() {
+    sgCtx.drawImage(frameCanvas, 0, 0, 48, 27);
+    const d = sgCtx.getImageData(0, 0, 48, 27).data, g = new Uint8Array(48 * 27);
+    for (let i = 0; i < g.length; i++) g[i] = (d[i * 4] * 3 + d[i * 4 + 1] * 6 + d[i * 4 + 2]) / 10;
+    return g;
+  }
+  function sigDiff(a, b) {
+    if (!a || !b) return 255;
+    let s = 0; for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]);
+    return s / a.length;
   }
   // crop a fractional region of the current frame -> normalized grayscale vector
   function vecOf(fr) {
@@ -144,13 +177,16 @@
     vis.track = vis.stream.getVideoTracks()[0];
     vis.track.addEventListener('ended', stopCapture);
     vis.running = true;
+    ai.sig = null;
     loop();
+    aiSchedule();
     renderScreenControls();
-    setScreenStatus('Захват идёт. Разметь слоты карт и обучи ранги.');
+    setScreenStatus(vis.engine === 'ai' ? 'Захват идёт. Жми «Прочитать ход» или включи авто.' : 'Захват идёт. Разметь слоты карт и обучи ранги.');
   }
   function stopCapture() {
     vis.running = false;
     if (vis.timer) { clearTimeout(vis.timer); vis.timer = 0; }
+    if (ai.timer) { clearTimeout(ai.timer); ai.timer = 0; }
     if (vis.track) { try { vis.track.stop(); } catch (e) {} }
     if (vis.stream) { try { vis.stream.getTracks().forEach(t => t.stop()); } catch (e) {} }
     vis.stream = vis.video = vis.track = null;
@@ -159,8 +195,62 @@
   }
   function loop() {
     if (!vis.running) return;
-    if (grabFrame()) recognise();
-    vis.timer = setTimeout(() => requestAnimationFrame(loop), 180);
+    if (grabFrame()) { if (vis.engine === 'templates') recognise(); else drawPreview(); }
+    vis.timer = setTimeout(() => requestAnimationFrame(loop), vis.engine === 'templates' ? 180 : 400);
+  }
+
+  // ---- AI vision path ----
+  // manual=true: the button (always sends). manual=false: auto timer (skips unchanged frames).
+  function aiRead(manual) {
+    if (ai.busy) return;
+    if (!vis.running) { setScreenStatus('Сначала запусти захват экрана.'); return; }
+    if (!ai.hasKey) { setScreenStatus('Нет ключа OpenRouter — нажми «Ключ OpenRouter…».'); return; }
+    if (!grabFrame()) { setScreenStatus('Нет кадра.'); return; }
+    const sig = frameSig();
+    if (!manual && ai.last && sigDiff(sig, ai.sig) < 1.5) return;   // nothing moved on the table
+    const dataUrl = frameToDataUrl(1024); if (!dataUrl) return;
+    ai.busy = true; setScreenStatus('Читаю кадр нейросетью…');
+    try {
+      chrome.runtime.sendMessage({ type: 'llm', dataUrl, model: ai.model }, (res) => {
+        ai.busy = false;
+        void chrome.runtime.lastError;
+        if (!res) { setScreenStatus('Нет ответа от фонового воркера (перезагрузи вкладку).'); return; }
+        if (res.error) { setScreenStatus('Ошибка модели: ' + res.error); if (/Нет API-ключа/.test(res.error)) refreshKeyStatus(); return; }
+        ai.sig = sig; ai.calls++;
+        if (typeof res.cost === 'number') ai.spent += res.cost;
+        ai.last = { player: res.player || [], dealer: res.dealer == null ? null : res.dealer };
+        setScreenStatus('Прочитано · запросов ' + ai.calls + (ai.spent ? ' · потрачено $' + ai.spent.toFixed(5) : ''));
+        renderAIResult();
+      });
+    } catch (e) { ai.busy = false; setScreenStatus('Ошибка: ' + ((e && e.message) || e) + ' (перезагрузи вкладку)'); }
+  }
+  function renderAIResult() {
+    const out = shadow && shadow.querySelector('.scr-result');
+    const sub = shadow && shadow.querySelector('.scr-sub');
+    if (!out) return;
+    const r = ai.last;
+    if (!r) { out.textContent = '—'; out.style.color = 'var(--ink)'; sub.textContent = vis.running ? 'нажми «Прочитать ход»' : 'запусти захват экрана'; return; }
+    const dec = advise(r.player, r.dealer);
+    if (!dec) { out.textContent = '—'; out.style.color = 'var(--ink)'; sub.textContent = !r.dealer ? 'не вижу карту дилера' : 'не вижу карты игрока'; return; }
+    out.textContent = ru(dec.move); out.style.color = COLOR[dec.move] || 'var(--ink)';
+    const hv = handValue(r.player);
+    sub.textContent = 'дилер ' + label(r.dealer) + ' · ты ' + r.player.map(label).join(',') + ' = ' + (hv.soft ? 'мягкие ' : '') + hv.total + (dec.note ? ' · ' + dec.note : '');
+  }
+  function aiSchedule() {
+    clearTimeout(ai.timer); ai.timer = 0;
+    if (ai.auto && vis.engine === 'ai' && vis.running) {
+      ai.timer = setTimeout(function run() { aiRead(false); ai.timer = setTimeout(run, ai.interval); }, 300);
+    }
+  }
+  function refreshKeyStatus() {
+    try {
+      chrome.runtime.sendMessage({ type: 'ai-status' }, (res) => {
+        void chrome.runtime.lastError;
+        ai.hasKey = !!(res && res.hasKey);
+        const k = shadow && shadow.querySelector('.ai-key');
+        if (k) { k.textContent = ai.hasKey ? 'ключ задан ✓' : 'ключ не задан'; k.style.color = ai.hasKey ? '#7ee2a8' : '#ffb3b3'; }
+      });
+    } catch (e) {}
   }
 
   function recognise() {
@@ -216,7 +306,13 @@
   function saveVision() {
     try {
       chrome.storage && chrome.storage.local.set({
-        bjVision: { slots: vis.slots, templates: vis.templates, thresh: vis.thresh }
+        bjVision: {
+          slots: vis.slots,
+          templates: vis.templates.map((t) => ({ rank: t.rank, vec: Array.from(t.vec) })),
+          thresh: vis.thresh,
+          engine: vis.engine,
+          ai: { model: ai.model, auto: ai.auto, interval: ai.interval }
+        }
       });
     } catch (e) {}
   }
@@ -224,7 +320,13 @@
     try {
       chrome.storage && chrome.storage.local.get('bjVision', (r) => {
         const v = r && r.bjVision;
-        if (v) { vis.slots = v.slots || []; vis.templates = (v.templates || []).map(t => ({ rank: t.rank, vec: Float32Array.from(t.vec) })); vis.thresh = v.thresh || 0.9; }
+        if (v) {
+          vis.slots = v.slots || [];
+          vis.templates = (v.templates || []).map((t) => ({ rank: t.rank, vec: Float32Array.from(t.vec) }));
+          vis.thresh = v.thresh || 0.9;
+          if (v.engine === 'templates' || v.engine === 'ai') vis.engine = v.engine;
+          if (v.ai) { ai.model = v.ai.model || ai.model; ai.auto = !!v.ai.auto; ai.interval = v.ai.interval || 3000; }
+        }
         cb && cb();
       });
     } catch (e) { cb && cb(); }
@@ -241,7 +343,7 @@
     host = document.createElement('div');
     host.id = '__bj-coach-host';
     host.style.cssText = 'position:fixed;top:16px;right:16px;z-index:2147483647;display:none;';
-    shadow = host.attachShadow({ mode: 'open' });
+    shadow = host.attachShadow({ mode: 'closed' });
     const style = document.createElement('style'); style.textContent = CSS; shadow.appendChild(style);
     const wrap = el('div', 'panel'); wrap.innerHTML = TEMPLATE; shadow.appendChild(wrap);
     document.documentElement.appendChild(host);
@@ -274,6 +376,7 @@
       shadow.querySelector('.view-trainer').classList.toggle('hidden', w !== 'trainer');
       shadow.querySelector('.view-screen').classList.toggle('hidden', w !== 'screen');
       if (w === 'trainer' && !trainer.hand) deal();
+      if (w === 'screen') refreshKeyStatus();
     }));
 
     buildPicker('.dealer-pick', (v) => { state.dealer = v; renderAdvisor(); });
@@ -289,7 +392,9 @@
 
     built = true;
     renderAdvisor();
-    loadVision(() => { renderScreenControls(); });
+    loadVision(() => { syncScreenInputs(); renderScreenControls(); });
+    refreshKeyStatus();
+    try { chrome.storage.onChanged.addListener((ch, area) => { if (area === 'local' && ch.bjAI) refreshKeyStatus(); }); } catch (e) {}
   }
 
   function bindToggle(id, key) {
@@ -362,6 +467,25 @@
     th.value = vis.thresh;
     th.addEventListener('input', () => { vis.thresh = parseFloat(th.value); shadow.querySelector('.scr-thv').textContent = vis.thresh.toFixed(2); saveVision(); });
 
+    // engine switch: Нейросеть / Шаблоны
+    shadow.querySelectorAll('.eng').forEach((b) => b.addEventListener('click', () => {
+      vis.engine = b.dataset.eng; saveVision(); aiSchedule(); renderScreenControls();
+      if (vis.engine === 'ai') renderAIResult(); else if (vis.running && grabFrame()) recognise();
+    }));
+    // AI controls
+    const dl = shadow.querySelector('#ai-models');
+    AI_MODELS.forEach(([id, name]) => { const o = document.createElement('option'); o.value = id; o.label = name; dl.appendChild(o); });
+    const mdl = shadow.querySelector('.ai-model');
+    mdl.addEventListener('change', () => { ai.model = mdl.value.trim() || AI_MODELS[0][0]; mdl.value = ai.model; saveVision(); });
+    shadow.querySelector('.ai-read').addEventListener('click', () => { refreshKeyStatus(); setTimeout(() => aiRead(true), 120); });
+    const au = shadow.querySelector('.ai-auto');
+    au.addEventListener('change', () => { ai.auto = au.checked; saveVision(); aiSchedule(); });
+    const iv = shadow.querySelector('.ai-int');
+    iv.addEventListener('change', () => { ai.interval = parseInt(iv.value, 10) || 3000; saveVision(); aiSchedule(); });
+    shadow.querySelector('.ai-opt').addEventListener('click', () => {
+      try { chrome.runtime.sendMessage({ type: 'open-options' }, () => { void chrome.runtime.lastError; }); } catch (e) { setScreenStatus('Перезагрузи вкладку: расширение обновилось.'); }
+    });
+
     // pointer: draw slots / click to teach
     let start = null;
     pcan.addEventListener('pointerdown', (e) => {
@@ -408,10 +532,24 @@
     setScreenStatus('Шаблон "' + label(vis.teachRank) + '" добавлен (всего ' + vis.templates.length + ').');
   }
   function setScreenStatus(t) { const s = shadow && shadow.querySelector('.scr-status'); if (s) s.textContent = t; }
+  // push loaded settings into the inputs
+  function syncScreenInputs() {
+    if (!shadow) return;
+    shadow.querySelector('.scr-thresh').value = vis.thresh;
+    shadow.querySelector('.scr-thv').textContent = (+vis.thresh).toFixed(2);
+    shadow.querySelector('.ai-model').value = ai.model;
+    shadow.querySelector('.ai-auto').checked = ai.auto;
+    const iv = shadow.querySelector('.ai-int'); iv.value = String(ai.interval);
+    if (iv.value !== String(ai.interval)) { ai.interval = 3000; iv.value = '3000'; }
+  }
   function renderScreenControls() {
     if (!shadow) return;
     const btn = shadow.querySelector('.scr-start');
     if (btn) { btn.textContent = vis.running ? '■ Стоп' : '▶ Захват экрана'; btn.classList.toggle('on', vis.running); }
+    const isAI = vis.engine === 'ai';
+    shadow.querySelectorAll('.eng').forEach((b) => b.classList.toggle('on', b.dataset.eng === vis.engine));
+    shadow.querySelectorAll('.scr-tpl').forEach((n) => n.classList.toggle('hidden', isAI));
+    shadow.querySelectorAll('.scr-ai').forEach((n) => n.classList.toggle('hidden', !isAI));
     const counts = {}; vis.templates.forEach(t => counts[t.rank] = (counts[t.rank] || 0) + 1);
     const taught = Object.keys(counts).filter(r => r !== '0').map(r => label(+r)).sort();
     const info = shadow.querySelector('.scr-taught');
@@ -470,6 +608,16 @@
   .scr-status{font-size:11.5px;opacity:.85;margin:7px 0;min-height:16px}
   .scr-taught{font-size:11px;opacity:.7;margin-bottom:6px}
   input[type=range]{flex:1}
+  .engs{display:flex;gap:6px;margin-bottom:8px}
+  .eng{flex:1;cursor:pointer;padding:5px 4px;border:1px solid var(--line);background:transparent;color:var(--ink);border-radius:8px;font-weight:600;font-size:12px}
+  .eng.on{background:rgba(255,255,255,.16);border-color:rgba(255,255,255,.4)}
+  .scr-ai{margin-top:6px}
+  .ai-key{font-size:12px;flex:1}
+  .ai-model{flex:1;min-width:0;background:rgba(255,255,255,.06);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:5px;font-size:12px}
+  .ai-read{width:100%;cursor:pointer;padding:9px;border:0;background:#2f7de0;color:#fff;border-radius:8px;font-weight:800;margin:6px 0 2px}
+  .ai-int{background:rgba(255,255,255,.06);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:4px;min-height:28px}
+  .ai-int option,.scr-rank option{background:#0a4a30}
+  .chk{display:flex;align-items:center;gap:4px;font-size:12px;cursor:pointer}
   `;
 
   const TEMPLATE = `
@@ -510,23 +658,40 @@
     </div>
 
     <div class="view-screen hidden">
+      <div class="engs"><button class="eng on" data-eng="ai">Нейросеть</button><button class="eng" data-eng="templates">Шаблоны</button></div>
       <button class="scr-start">▶ Захват экрана</button>
       <canvas class="scr-canvas"></canvas>
-      <div class="scr-taught"></div>
-      <div class="row">
-        <button class="mini scr-dealer">+ слот дилера</button>
-        <button class="mini scr-player">+ слот игрока</button>
-        <button class="mini scr-clear">× слоты</button>
+
+      <div class="scr-ai">
+        <div class="row"><span class="ai-key">…</span><button class="mini ai-opt">Ключ OpenRouter…</button></div>
+        <div class="row"><span class="lab" style="margin:0">модель</span><input class="ai-model" list="ai-models" spellcheck="false"><datalist id="ai-models"></datalist></div>
+        <button class="ai-read">👁 Прочитать ход</button>
+        <div class="row">
+          <label class="chk"><input type="checkbox" class="ai-auto"> авто каждые</label>
+          <select class="ai-int"><option value="2000">2 с</option><option value="3000">3 с</option><option value="5000">5 с</option><option value="10000">10 с</option></select>
+        </div>
       </div>
-      <div class="row">
-        <button class="mini scr-teach">обучить ранг</button>
-        <select class="scr-rank"></select>
-        <button class="mini scr-clear-t">× шаблоны</button>
+
+      <div class="scr-tpl hidden">
+        <div class="scr-taught"></div>
+        <div class="row">
+          <button class="mini scr-dealer">+ слот дилера</button>
+          <button class="mini scr-player">+ слот игрока</button>
+          <button class="mini scr-clear">× слоты</button>
+        </div>
+        <div class="row">
+          <button class="mini scr-teach">обучить ранг</button>
+          <select class="scr-rank"></select>
+          <button class="mini scr-clear-t">× шаблоны</button>
+        </div>
+        <div class="row"><span class="lab" style="margin:0">порог</span><input type="range" class="scr-thresh" min="0.3" max="2" step="0.05"><span class="scr-thv">0.90</span></div>
       </div>
-      <div class="row"><span class="lab" style="margin:0">порог</span><input type="range" class="scr-thresh" min="0.3" max="2" step="0.05"><span class="scr-thv">0.90</span></div>
+
       <div class="result-box"><div class="scr-result">—</div><div class="scr-sub">запусти захват экрана</div></div>
       <div class="scr-status"></div>
-      <div class="foot">Калибровка один раз на сайт: 1) Захват экрана → выбери вкладку. 2) «+ слот дилера/игрока» → обведи, где лежат карты. 3) «обучить ранг»: выбери ранг и кликни слот, где он сейчас виден — повтори для всех рангов за несколько раздач. Дальше ход считается сам. Распознаёт только то, чему обучишь; для игры на реальные деньги во многих казино внешний софт запрещён правилами.</div>
+      <div class="foot scr-ai">Нейросеть: 1) «Ключ OpenRouter…» → вставь свой ключ (хранится только в браузере). 2) Захват экрана → выбери вкладку со столом. 3) «Прочитать ход» или авто. Модель только считывает карты, ход считает локальный движок. Цена — доли цента за кадр; в авто одинаковые кадры не отправляются. Модель может ошибиться — сверяй с экраном.</div>
+      <div class="foot scr-tpl hidden">Шаблоны (без сети и денег): 1) Захват экрана → выбери вкладку. 2) «+ слот дилера/игрока» → обведи, где лежат карты. 3) «обучить ранг»: выбери ранг и кликни слот, где он сейчас виден — повтори для всех рангов. Распознаёт только то, чему обучишь.</div>
+      <div class="foot">Во многих казино внешний софт запрещён правилами — твой риск.</div>
     </div>
   </div>`;
 })();
