@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Blackjack Basic Strategy Coach",
+  "version": "1.0.0",
+  "description": "Плавающая панель-советчик и тренажёр по базовой стратегии блэкджека. Карты вводишь сам — расширение ничего не читает с экрана и не ходит в сеть.",
+  "action": { "default_title": "Показать/скрыть Blackjack Coach" },
+  "background": { "service_worker": "background.js" },
+  "commands": {
+    "toggle-panel": {
+      "suggested_key": { "default": "Alt+B" },
+      "description": "Показать/скрыть панель"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
