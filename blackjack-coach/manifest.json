@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "description": "Плавающая панель-советчик и тренажёр по базовой стратегии блэкджека. Карты вводишь сам — расширение ничего не читает с экрана и не ходит в сеть.",
   "action": { "default_title": "Показать/скрыть Blackjack Coach" },
+  "permissions": ["storage"],
   "background": { "service_worker": "background.js" },
   "commands": {
     "toggle-panel": {
