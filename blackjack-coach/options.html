@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Blackjack Coach — ключ OpenRouter</title>
+<style>
+  *{box-sizing:border-box;font-family:'Segoe UI',system-ui,Arial,sans-serif}
+  body{margin:0;background:#0a4a30;color:#f3f6f1;display:flex;justify-content:center;padding:40px 16px}
+  .box{width:100%;max-width:520px;background:#0b5d3b;border:1px solid rgba(255,255,255,.14);border-radius:12px;padding:22px}
+  h1{font-size:18px;margin:0 0 4px}h1 span{color:#d4af37}
+  p{font-size:13px;opacity:.85;line-height:1.5;margin:6px 0 14px}
+  label{display:block;font-size:12px;text-transform:uppercase;letter-spacing:.6px;opacity:.75;margin:14px 0 6px}
+  input{width:100%;padding:10px;border-radius:8px;border:1px solid rgba(255,255,255,.2);background:rgba(0,0,0,.25);color:#fff;font-size:14px}
+  .row{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap}
+  button{cursor:pointer;padding:10px 14px;border-radius:8px;border:0;font-weight:700;font-size:14px}
+  .save{background:#d4af37;color:#1a1200}.check{background:rgba(255,255,255,.12);color:#fff}.del{background:transparent;color:#ffb3b3;border:1px solid rgba(255,120,120,.4)}
+  .st{margin-top:14px;font-size:13px;min-height:18px}
+  .ok{color:#7ee2a8}.bad{color:#ff9c9c}
+  a{color:#d4af37}
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>♠ Blackjack <span>Coach</span> — нейросеть</h1>
+  <p>Режим «AI» во вкладке «Экран» отправляет кадр в <a href="https://openrouter.ai/keys" target="_blank" rel="noopener">OpenRouter</a>
+    и получает обратно карты. Нужен твой API-ключ: он хранится только в этом браузере
+    (<code>chrome.storage.local</code>) и уходит только в запросы к openrouter.ai.
+    Сайт, на котором открыта панель, ключ не видит.</p>
+  <label for="key">API-ключ OpenRouter</label>
+  <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="sk-or-v1-…">
+  <div class="row">
+    <button class="save" id="save">Сохранить</button>
+    <button class="check" id="check">Проверить ключ</button>
+    <button class="del" id="del">Удалить ключ</button>
+  </div>
+  <div class="st" id="st"></div>
+</div>
+<script src="options.js"></script>
+</body>
+</html>
