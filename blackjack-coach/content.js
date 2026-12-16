@@ -7,9 +7,11 @@
  *                 vision LLM via OpenRouter (background.js, user's own key),
  *                 then feed the verified strategy engine and show the move live.
  *
- * Strategy engine is pure lookup math (4–8 decks; H17 / surrender / DAS toggles),
- * verified against 62 reference hands. The only network call is the optional AI
- * mode, made by the service worker; this script never sees the API key.
+ * Strategy engine is pure lookup math (4–8 decks; H17 / surrender / DAS toggles,
+ * saved between visits; "after split" flag per hand). Every two-card cell was
+ * checked against exact expected values for 8 rule sets at 4, 6 and 8 decks.
+ * The only network call is the optional AI mode, made by the service worker;
+ * this script never sees the API key.
  *
  * Honest note: template recognition must be calibrated per site; the AI mode
  * needs no calibration but costs a fraction of a cent per frame and can misread.
@@ -19,7 +21,9 @@
   window.__bjCoachLoaded = true;
 
   // ---------------------------------------------------------------- settings
-  const S = { h17: false, surrender: true, das: true };
+  // Defaults fit typical live online tables (S17, DAS, no surrender); the user's
+  // choices are stored in chrome.storage.local (bjRules) and restored on load.
+  const S = { h17: false, surrender: false, das: true };
 
   // ----------------------------------------------------------- strategy core
   function handValue(cards) {
@@ -30,7 +34,7 @@
   }
   const M = { HIT: 'HIT', STAND: 'STAND', DOUBLE: 'DOUBLE', SPLIT: 'SPLIT', SUR: 'SURRENDER', BJ: 'BLACKJACK' };
   function dbl(canDouble, fb) {
-    return canDouble ? { move: M.DOUBLE } : { move: fb, note: 'Дабл только на первых двух картах → ' + ru(fb) };
+    return canDouble ? { move: M.DOUBLE } : { move: fb, note: 'Удвоить нельзя → ' + ru(fb) };
   }
   function pairMove(p, d) {
     if (p === 11) return { move: M.SPLIT };
@@ -66,20 +70,35 @@
     if (t === 16 || t === 15) return (d >= 4 && d <= 6) ? dbl(canDouble, M.HIT) : { move: M.HIT };
     return (d >= 5 && d <= 6) ? dbl(canDouble, M.HIT) : { move: M.HIT };
   }
-  function advise(cards, d) {
+  // opt.split: this hand came from a split. Then a two-card 21 is not a blackjack,
+  // there is no re-split (live tables allow one split), no surrender, and a double
+  // only with DAS. In every re-pair the hard/soft-total move is the best legal one.
+  function advise(cards, d, opt) {
     if (!cards.length || !d) return null;
+    const split = !!(opt && opt.split);
     const first2 = cards.length === 2;
     const { total, soft } = handValue(cards);
-    const canDouble = first2, canSur = first2 && S.surrender;
-    if (first2 && soft && total === 21) return { move: M.BJ };
-    if (first2 && cards[0] === cards[1]) { const pr = pairMove(cards[0], d); if (pr) return pr; }
+    const canDouble = first2 && (!split || S.das), canSur = first2 && S.surrender && !split;
+    if (first2 && soft && total === 21) return split ? { move: M.STAND, note: '21 после сплита — не блэкджек' } : { move: M.BJ };
+    let pre = '';
+    if (first2 && cards[0] === cards[1]) {
+      // H17 + surrender: 8,8 v A surrenders (EV -0.500 vs -0.520 for the split).
+      if (canSur && S.h17 && cards[0] === 8 && d === 11) return { move: M.SUR, note: 'Иначе — Split' };
+      const pr = pairMove(cards[0], d);
+      if (pr && !split) return pr;
+      if (pr && pr.move === M.SPLIT) pre = 'Пересплит нельзя → по сумме';
+    }
     if (canSur && !soft) {
       if (total === 16 && (d === 9 || d === 10 || d === 11)) return { move: M.SUR, note: 'Иначе — Hit' };
       if (total === 15 && d === 10) return { move: M.SUR, note: 'Иначе — Hit' };
       if (S.h17 && total === 15 && d === 11) return { move: M.SUR, note: 'Иначе — Hit' };
       if (S.h17 && total === 17 && d === 11) return { move: M.SUR, note: 'Иначе — Stand' };
     }
-    return soft ? softMove(total, d, canDouble) : hardMove(total, d, canDouble);
+    // Hard 16 of 3+ cards v 10: standing beats hitting at 4–8 decks (it is hit with 2 cards).
+    const r = (!soft && !first2 && total === 16 && d === 10) ? { move: M.STAND, note: '16 из 3+ карт против 10' }
+      : soft ? softMove(total, d, canDouble) : hardMove(total, d, canDouble);
+    if (pre) return { move: r.move, note: r.note ? pre + ' · ' + r.note : pre };
+    return r;
   }
 
   // --------------------------------------------------------------- labels
@@ -230,11 +249,12 @@
     if (!out) return;
     const r = ai.last;
     if (!r) { out.textContent = '—'; out.style.color = 'var(--ink)'; sub.textContent = vis.running ? 'нажми «Прочитать ход»' : 'запусти захват экрана'; return; }
-    const dec = advise(r.player, r.dealer);
+    seenDealer(r.dealer);
+    const dec = advise(r.player, r.dealer, { split: state.split });
     if (!dec) { out.textContent = '—'; out.style.color = 'var(--ink)'; sub.textContent = !r.dealer ? 'не вижу карту дилера' : 'не вижу карты игрока'; return; }
     out.textContent = ru(dec.move); out.style.color = COLOR[dec.move] || 'var(--ink)';
     const hv = handValue(r.player);
-    sub.textContent = 'дилер ' + label(r.dealer) + ' · ты ' + r.player.map(label).join(',') + ' = ' + (hv.soft ? 'мягкие ' : '') + hv.total + (dec.note ? ' · ' + dec.note : '');
+    sub.textContent = (state.split ? 'после сплита · ' : '') + 'дилер ' + label(r.dealer) + ' · ты ' + r.player.map(label).join(',') + ' = ' + (hv.soft ? 'мягкие ' : '') + hv.total + (dec.note ? ' · ' + dec.note : '');
   }
   function aiSchedule() {
     clearTimeout(ai.timer); ai.timer = 0;
@@ -263,7 +283,8 @@
     }
     drawPreview(marks);
     const d = dealer[0] || null;
-    const dec = advise(player, d);
+    seenDealer(d);
+    const dec = advise(player, d, { split: state.split });
     const out = shadow && shadow.querySelector('.scr-result');
     const sub = shadow && shadow.querySelector('.scr-sub');
     if (!out) return;
@@ -271,7 +292,7 @@
     if (!dec) { out.textContent = '—'; out.style.color = 'var(--ink)'; sub.textContent = d ? 'жду карты игрока' : 'жду карту дилера'; return; }
     out.textContent = ru(dec.move); out.style.color = COLOR[dec.move] || 'var(--ink)';
     const hv = handValue(player);
-    sub.textContent = 'дилер ' + label(d) + ' · ты ' + player.map(label).join(',') + ' = ' + (hv.soft ? 'мягкие ' : '') + hv.total + (dec.note ? ' · ' + dec.note : '');
+    sub.textContent = (state.split ? 'после сплита · ' : '') + 'дилер ' + label(d) + ' · ты ' + player.map(label).join(',') + ' = ' + (hv.soft ? 'мягкие ' : '') + hv.total + (dec.note ? ' · ' + dec.note : '');
   }
 
   // preview canvas: draw the live frame scaled, overlay slots + detected ranks
@@ -331,10 +352,27 @@
       });
     } catch (e) { cb && cb(); }
   }
+  const RULE_KEYS = ['h17', 'surrender', 'das'];
+  function applyRules(v) {
+    if (!v) return;
+    for (const k of RULE_KEYS) if (typeof v[k] === 'boolean') S[k] = v[k];
+    if (!built) return;
+    shadow.getElementById('t-h17').checked = S.h17;
+    shadow.getElementById('t-sur').checked = S.surrender;
+    shadow.getElementById('t-das').checked = S.das;
+    rerenderAll();
+  }
+  function saveRules() {
+    try { chrome.storage && chrome.storage.local.set({ bjRules: { h17: S.h17, surrender: S.surrender, das: S.das } }); } catch (e) {}
+  }
+  function loadRules() {
+    try { chrome.storage && chrome.storage.local.get('bjRules', (r) => applyRules(r && r.bjRules)); } catch (e) {}
+  }
 
   // ------------------------------------------------------------------- UI
   let host, shadow, visible = false, built = false;
-  const state = { dealer: null, player: [] };
+  // split: the hand being advised came from a split (manual tick; cleared when the dealer upcard changes)
+  const state = { dealer: null, player: [], split: false, lastDealer: null };
   const trainer = { hand: null, answered: false, right: 0, total: 0 };
 
   function el(tag, cls, html) { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; }
@@ -383,7 +421,8 @@
     buildPicker('.player-pick', (v) => { state.player.push(v); renderAdvisor(); });
     shadow.querySelector('.p-clear').addEventListener('click', () => { state.player = []; renderAdvisor(); });
     shadow.querySelector('.p-undo').addEventListener('click', () => { state.player.pop(); renderAdvisor(); });
-    shadow.querySelector('.d-clear').addEventListener('click', () => { state.dealer = null; renderAdvisor(); });
+    shadow.querySelector('.d-clear').addEventListener('click', () => { state.dealer = null; state.split = false; syncSplit(); renderAdvisor(); });
+    shadow.querySelectorAll('.split-chk').forEach((c) => c.addEventListener('change', () => { state.split = c.checked; syncSplit(); rerenderAll(); }));
 
     shadow.querySelectorAll('.tr-act').forEach(b => b.addEventListener('click', () => answer(b.dataset.m)));
     shadow.querySelector('.tr-next').addEventListener('click', deal);
@@ -392,14 +431,32 @@
 
     built = true;
     renderAdvisor();
+    loadRules();
     loadVision(() => { syncScreenInputs(); renderScreenControls(); });
     refreshKeyStatus();
-    try { chrome.storage.onChanged.addListener((ch, area) => { if (area === 'local' && ch.bjAI) refreshKeyStatus(); }); } catch (e) {}
+    try {
+      chrome.storage.onChanged.addListener((ch, area) => {
+        if (area !== 'local') return;
+        if (ch.bjAI) refreshKeyStatus();
+        if (ch.bjRules) applyRules(ch.bjRules.newValue);   // same rules in every open tab
+      });
+    } catch (e) {}
   }
 
   function bindToggle(id, key) {
     const inp = shadow.getElementById(id); inp.checked = S[key];
-    inp.addEventListener('change', () => { S[key] = inp.checked; renderAdvisor(); if (trainer.hand) { trainer.answered = false; renderTrainer(); } });
+    inp.addEventListener('change', () => { S[key] = inp.checked; saveRules(); rerenderAll(); });
+  }
+  function rerenderAll() {
+    renderAdvisor();
+    if (trainer.hand) { trainer.answered = false; renderTrainer(); }
+    if (vis.engine === 'ai') renderAIResult();
+  }
+  function syncSplit() { if (shadow) shadow.querySelectorAll('.split-chk').forEach((c) => { c.checked = state.split; }); }
+  // A different dealer upcard means a new round, so a ticked "after split" no longer applies.
+  function seenDealer(d) {
+    if (d && state.lastDealer && d !== state.lastDealer && state.split) { state.split = false; syncSplit(); }
+    if (d) state.lastDealer = d;
   }
   function buildPicker(sel, onPick) {
     const box = shadow.querySelector(sel);
@@ -413,10 +470,11 @@
     state.player.forEach(v => pc.appendChild(el('span', 'chip', label(v))));
     if (!state.player.length) pc.appendChild(el('span', 'muted', 'нажми свои карты'));
     const out = shadow.querySelector('.result'), sub = shadow.querySelector('.result-sub');
-    const dec = advise(state.player, state.dealer);
+    seenDealer(state.dealer);
+    const dec = advise(state.player, state.dealer, { split: state.split });
     if (!dec) { out.textContent = '—'; out.style.color = 'var(--ink)'; sub.textContent = state.dealer ? 'добавь свои карты' : 'укажи карту дилера'; return; }
     out.textContent = ru(dec.move); out.style.color = COLOR[dec.move] || 'var(--ink)';
-    const hv = handValue(state.player); let line = (hv.soft ? 'мягкие ' : '') + hv.total; if (dec.note) line += ' · ' + dec.note;
+    const hv = handValue(state.player); let line = (state.split ? 'после сплита · ' : '') + (hv.soft ? 'мягкие ' : '') + hv.total; if (dec.note) line += ' · ' + dec.note;
     sub.textContent = line;
   }
 
@@ -640,9 +698,10 @@
       <div class="row"><div class="show dealer-show">—</div><button class="mini d-clear">сброс</button></div>
       <div class="lab">Твои карты</div><div class="pick player-pick"></div>
       <div class="row"><div class="show player-show"></div></div>
-      <div class="row"><button class="mini p-undo">← убрать</button><button class="mini p-clear">очистить</button></div>
+      <div class="row"><button class="mini p-undo">← убрать</button><button class="mini p-clear">очистить</button>
+        <label class="chk" title="Отметь, когда считаешь руку, получившуюся после сплита. Снимется сам, когда сменится карта дилера."><input type="checkbox" class="split-chk"> после сплита</label></div>
       <div class="result-box"><div class="result">—</div><div class="result-sub">укажи карту дилера</div></div>
-      <div class="foot">Базовая стратегия, 4–8 колод. Минимизирует перевес казино (~0,5%), но не делает блэкджек выигрышной игрой.</div>
+      <div class="foot">Базовая стратегия, 4–8 колод. Минимизирует перевес казино (~0,5%), но не делает блэкджек выигрышной игрой: даже идеальная игра выигрывает ~43% раздач.</div>
     </div>
 
     <div class="view-trainer hidden">
@@ -687,6 +746,7 @@
         <div class="row"><span class="lab" style="margin:0">порог</span><input type="range" class="scr-thresh" min="0.3" max="2" step="0.05"><span class="scr-thv">0.90</span></div>
       </div>
 
+      <div class="row"><label class="chk" title="Отметь, когда считаешь руку, получившуюся после сплита. Снимется сам, когда сменится карта дилера."><input type="checkbox" class="split-chk"> рука после сплита</label></div>
       <div class="result-box"><div class="scr-result">—</div><div class="scr-sub">запусти захват экрана</div></div>
       <div class="scr-status"></div>
       <div class="foot scr-ai">Нейросеть: 1) «Ключ OpenRouter…» → вставь свой ключ (хранится только в браузере). 2) Захват экрана → выбери вкладку со столом. 3) «Прочитать ход» или авто. Модель только считывает карты, ход считает локальный движок. Цена — доли цента за кадр; в авто одинаковые кадры не отправляются. Модель может ошибиться — сверяй с экраном.</div>
